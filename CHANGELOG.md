@@ -1,5 +1,33 @@
 # Changelog
 
+## [Unreleased] - Fix: Newly Joined CAPs Were Never Discovered or Configured
+
+A freshly reset CAP that joins CAPsMAN gets controller interfaces named
+`cap-wifi1` / `cap-wifi2` (RouterOS 7.21, wifi-qcom). `discoverCapInterfaces`
+kept only names ending in `-2g`/`-5g` and derived the CAP identity from the name,
+so the new CAP was never found, never renamed and never given SSIDs or channels.
+Its radios stayed disabled on the controller and it ran only on local fallback.
+Moving it first in the CAP list did not help: it was a name filter, not timing.
+
+### What changed
+- New `lib/cap-discovery.js`. Identity comes from each master interface's
+  `cap=<identity>@<base-mac>` field. Interfaces are renamed to
+  `<identity>-2g`/`-5g` by radio band, with a pure rename plan: swapped pairs go
+  through temporary names; a target name held by a stale interface is reported
+  and the interface is configured under its current name. Renames use
+  `execStrict` so "already have such name" is not taken as success.
+- The fixed 3s sleep before Phase 2.5 is replaced by polling: every configured
+  CAP identity must be in `remote-cap` with state Ok and have its radio
+  interfaces. Bounded by `--cap-wait <secs>` (default 120). A CAP that never
+  shows up is named and counted as failed. The same wait runs after Phase 2.6,
+  which restarts CAP mode on every CAP.
+- Phase 2 (CAP configure) and Phase 2.6 (local fallback and rebind wait) run
+  the CAPs concurrently, each line prefixed `[identity]`. Controller work
+  (Phase 1, 2.5, 2.75) stays serial. `--sequential` restores one CAP at a time
+  with the stagger delay. The rebind wait is 30s (was 15s).
+- `cap.certificate` / `capsman.certificate` on a CAP (for example `request`)
+  is now applied to `/interface wifi cap`. It was ignored before.
+
 ## [6.4.2] - 2026-11-18 - Fix: Channel Settings Never Reached Radios With txPower
 
 `applyBandSettings` sent one line:

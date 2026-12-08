@@ -4,6 +4,55 @@ const fs = require('fs');
 const yaml = require('js-yaml');
 const { configureMikroTik, configureCapInterfacesOnController, configureLocalCapFallback, configureAccessLists, extractHostname } = require('./mikrotik-no-vlan-filtering.js');
 const { validateRouterConfig } = require('./lib/validate-router');
+const { waitForCapsOnController } = require('./lib/capsman');
+const { capIdentityOf } = require('./lib/cap-discovery');
+const { AsyncLocalStorage } = require('async_hooks');
+const util = require('util');
+
+const DEFAULT_CAP_WAIT_SECS = 120;
+
+// Concurrent CAP work interleaves output. Every console line printed inside
+// withLogPrefix() carries that device's label, so the log stays readable.
+const logContext = new AsyncLocalStorage();
+let logPrefixInstalled = false;
+function installLogPrefix() {
+  if (logPrefixInstalled) return;
+  logPrefixInstalled = true;
+  for (const method of ['log', 'error', 'warn']) {
+    const original = console[method].bind(console);
+    console[method] = (...args) => {
+      const label = logContext.getStore();
+      if (!label) return original(...args);
+      return original(prefixLines(label, util.format(...args)));
+    };
+  }
+}
+
+/**
+ * Prefix every line of a message with a device label.
+ * @param {string} label
+ * @param {string} text
+ * @returns {string}
+ */
+function prefixLines(label, text) {
+  return text.split('\n').map(line => `[${label}] ${line}`).join('\n');
+}
+
+/**
+ * Run fn with console output prefixed by label (for concurrent devices).
+ * @template T
+ * @param {string} label
+ * @param {() => Promise<T>} fn
+ * @returns {Promise<T>}
+ */
+function withLogPrefix(label, fn) {
+  installLogPrefix();
+  return logContext.run(label, fn);
+}
+
+function capLabel(cap) {
+  return capIdentityOf(cap) || cap.device?.host || 'cap';
+}
 
 /**
  * A later phase failed for a device that already has a result. Flip that
@@ -204,9 +253,12 @@ async function main() {
     console.log('');
     console.log('Options:');
     console.log('  --parallel       Apply configurations in parallel (faster but causes network-wide outage)');
-    console.log('  --sequential     Apply configurations sequentially (default, clearer output)');
+    console.log('  --sequential     Apply configurations sequentially (default, clearer output).');
+    console.log('                   CAPsMAN: CAPs are configured concurrently by default; this');
+    console.log('                   restores one CAP at a time with the stagger delay');
     console.log('  --delay <secs>   Wait between devices for client roaming (default: 5, sequential only)');
     console.log('  --no-delay       Skip delay between devices');
+    console.log(`  --cap-wait <secs> CAPsMAN: max wait for all CAPs to join the controller (default: ${DEFAULT_CAP_WAIT_SECS})`);
     console.log('');
     console.log('Examples:');
     console.log('  node apply-multiple-devices.js multiple-devices.yaml');
@@ -237,6 +289,17 @@ async function main() {
   }
   if (noDelay) {
     staggerDelay = 0;
+  }
+
+  // CAPsMAN: CAPs are configured concurrently unless --sequential.
+  const sequentialCaps = args.includes('--sequential');
+
+  // CAPsMAN: how long to wait for every CAP to (re)join the controller.
+  let capWaitSecs = DEFAULT_CAP_WAIT_SECS;
+  const capWaitIndex = args.indexOf('--cap-wait');
+  if (capWaitIndex !== -1 && args[capWaitIndex + 1]) {
+    const parsed = parseInt(args[capWaitIndex + 1], 10);
+    if (!isNaN(parsed) && parsed >= 0) capWaitSecs = parsed;
   }
 
   console.log('=== MikroTik Multi-Device Configuration ===');
@@ -284,7 +347,7 @@ async function main() {
     const caps = devices.filter(d => d.role === 'cap');
     console.log('CAPsMAN deployment detected:');
     console.log(`  Controller: ${controller ? controller.device?.host : 'MISSING'}`);
-    console.log(`  CAP devices: ${caps.length}`);
+    console.log(`  CAP devices: ${caps.length} (${sequentialCaps ? 'one at a time' : 'configured concurrently'})`);
     if (deploymentSsids.length > 0) {
       console.log(`  Shared SSIDs: ${deploymentSsids.length}`);
     }
@@ -437,22 +500,60 @@ async function main() {
     console.log('\n⏳ Waiting 5s for CAPsMAN service to initialize...');
     await new Promise(resolve => setTimeout(resolve, 5000));
 
+    // Wait until every configured CAP is connected (remote-cap state Ok) and
+    // has its radio interfaces on the controller. A CAP that never shows up
+    // is named and counted as failed, not skipped in silence.
+    const waitIdentities = [];
+    const capByIdentity = new Map();
+    for (const cap of caps) {
+      const id = capIdentityOf(cap);
+      if (id) {
+        waitIdentities.push(id);
+        capByIdentity.set(id, cap);
+      } else {
+        console.log(`⚠️  ${cap.device.host}: no identity in config (IP host), cannot check it joined CAPsMAN. Set "identity:" to fix.`);
+      }
+    }
+    async function waitForAllCaps(when) {
+      if (waitIdentities.length === 0) return;
+      console.log(`⏳ Waiting up to ${capWaitSecs}s for ${waitIdentities.length} CAP(s) to join CAPsMAN with radio interfaces...`);
+      const { ready, missing } = await waitForCapsOnController(controllerConfig, waitIdentities, {
+        timeoutMs: capWaitSecs * 1000
+      });
+      if (ready) return;
+      console.error(`\n⚠️  ${missing.length} CAP(s) not ready on the controller ${when} after ${capWaitSecs}s:`);
+      for (const m of missing) {
+        console.error(`    - ${m.identity}: ${m.reason}`);
+        const cap = capByIdentity.get(m.identity);
+        markDegraded(results, devices.indexOf(cap) + 1, cap.device.host, 'cap',
+          `not ready on CAPsMAN controller ${when}: ${m.reason}`);
+      }
+      console.error('    Those CAPs get no SSIDs/channels from the controller in this run.');
+    }
+
     // Phase 2: Configure CAPs
     if (caps.length > 0) {
       console.log(`\n=== Phase 2: Configuring ${caps.length} CAP Device(s) ===\n`);
 
-      if (parallel) {
-        const capPromises = caps.map(async (deviceConfig) => {
+      if (!sequentialCaps) {
+        // Each CAP is a separate device and Phase 2 writes only to that CAP,
+        // so they are configured concurrently. One wait below covers all of
+        // them rejoining CAPsMAN. Output lines carry a [CAP] prefix.
+        console.log('Configuring CAPs concurrently (use --sequential to stagger them)\n');
+        const capResults = await Promise.all(caps.map(deviceConfig => {
           const mtConfig = buildMtConfig(deviceConfig);
           const capIndex = devices.indexOf(deviceConfig) + 1;
-          try {
-            await configureMikroTik(mtConfig);
-            return { index: capIndex, host: mtConfig.host, role: 'cap', success: true };
-          } catch (error) {
-            return { index: capIndex, host: mtConfig.host, role: 'cap', success: false, error: error.message };
-          }
-        });
-        const capResults = await Promise.all(capPromises);
+          return withLogPrefix(capLabel(deviceConfig), async () => {
+            try {
+              await configureMikroTik(mtConfig);
+              console.log(`\n✓ CAP configured: ${mtConfig.host}`);
+              return { index: capIndex, host: mtConfig.host, role: 'cap', success: true };
+            } catch (error) {
+              console.error(`\n✗ CAP configuration failed: ${error.message}`);
+              return { index: capIndex, host: mtConfig.host, role: 'cap', success: false, error: error.message };
+            }
+          });
+        }));
         results.push(...capResults);
       } else {
         for (let i = 0; i < caps.length; i++) {
@@ -488,8 +589,10 @@ async function main() {
       // For wifi-qcom CAPsMAN, CAP interfaces must be configured directly after CAPs connect
       // This function detects the WiFi package and skips if wifiwave2 (uses provisioning rules)
       console.log('\n=== Phase 2.5: Configuring CAP Interfaces on Controller ===\n');
-      console.log('⏳ Waiting 3s for CAP interfaces to appear...');
-      await new Promise(resolve => setTimeout(resolve, 3000));
+      // Each CAP's Phase 2 reconfigure drops its CAPsMAN session (capsman-vlan
+      // and CAP mode are recreated). Wait until every CAP is back, Ok, with
+      // its radio interfaces, instead of a fixed sleep that a slow CAP misses.
+      await waitForAllCaps('before configuring CAP interfaces');
 
       // Build array of CAP device configs with wifi settings (txPower, etc.)
       // These are passed to configure per-device settings on CAP interfaces
@@ -559,7 +662,10 @@ async function main() {
     if (capsWithSsids.length > 0) {
       console.log(`\n=== Phase 2.6: Configuring Local WiFi Fallback on CAP Devices ===\n`);
 
-      for (const cap of capsWithSsids) {
+      // Phase 2.6 writes only to each CAP (never the controller), so CAPs run
+      // concurrently and their rebind waits overlap. --sequential keeps the
+      // old one-at-a-time order.
+      const configureFallback = async (cap) => {
         const capConfig = {
           host: cap.device.host,
           username: cap.device.username,
@@ -586,9 +692,21 @@ async function main() {
           // Non-fatal - CAP still works with controller, just no fallback
           console.error(`⚠️  Local fallback warning for ${cap.device.host}: ${error.message}`);
         }
+      };
+
+      if (sequentialCaps) {
+        for (const cap of capsWithSsids) await configureFallback(cap);
+      } else {
+        await Promise.all(capsWithSsids.map(cap =>
+          withLogPrefix(capLabel(cap), () => configureFallback(cap))));
       }
 
       console.log('\n✓ Local WiFi fallback configuration complete');
+
+      // The fallback restarts CAP mode on every CAP, which drops its CAPsMAN
+      // session again. Confirm they all came back.
+      console.log('\n=== Phase 2.6: Waiting for CAPs to rejoin CAPsMAN ===\n');
+      await waitForAllCaps('after local fallback');
     }
 
     // Phase 3: Configure standalone devices (if any mixed in)
@@ -699,4 +817,4 @@ async function main() {
 
 if (require.main === module) main();
 
-module.exports = { markDegraded };
+module.exports = { markDegraded, prefixLines, withLogPrefix };

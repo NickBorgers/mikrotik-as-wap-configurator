@@ -21,6 +21,8 @@
 - `lib/validate-router.js` - Shared router validation (used by BOTH apply entry points)
 - `lib/routeros-args.js` - Command-argument encoding/validation (use for EVERY device command value)
 - `test/router.test.js` - Router regression tests (`npm test`)
+- `lib/cap-discovery.js` - CAPsMAN: find/rename CAP interfaces on the controller, wait for CAPs to join
+- `test/capsman.test.js` - CAPsMAN discovery/naming/wait tests (`npm test`)
 - `router.example.yaml` - Example router configuration (multi-WAN failover)
 - `config.yaml` - Active device configuration (gitignored, contains credentials)
 - `config.example.yaml` - Example for documentation and Docker image
@@ -151,11 +153,21 @@ const BAND_TO_INTERFACE = {
 - **v5.0.0: wifi-qcom is the only supported WiFi package** (wifiwave2 support removed)
 - wifi-qcom doesn't support `/interface/wifi/capsman/configuration` or `/provisioning` commands
 - Solution: Configure CAP-operated interfaces directly on the controller after CAPs connect
-- CAP interfaces appear on controller with naming pattern: `<cap-identity>-2g`, `<cap-identity>-5g`
+- A newly joined CAP's interfaces appear on the controller as `cap-wifi1` / `cap-wifi2`
+  (RouterOS 7.21 default). Discovery (`lib/cap-discovery.js`) takes the CAP identity from
+  each master interface's `cap=<identity>@<base-mac>%...` field, NOT from the name, and
+  renames them to `<cap-identity>-2g` / `<cap-identity>-5g` by radio band. Before this fix
+  discovery kept only names ending in -2g/-5g, so a new CAP was never configured.
 - Deployment phases:
   1. Phase 1: Enable CAPsMAN service on controller (no configuration objects)
-  2. Phase 2: CAPs connect to controller, creating CAP interfaces
-  3. Phase 2.5: Configure each CAP interface directly with SSID/security/datapath, **then configure controller local radios** (wifi1/wifi2) with correct per-SSID settings (FT, steering, datapath/VLAN)
+  2. Phase 2: CAPs configured concurrently (`--sequential` = one at a time + stagger)
+  3. Wait (bounded, `--cap-wait`, default 120s) until every CAP identity is in `remote-cap`
+     with state Ok AND has its radio interfaces on the controller. A CAP that never shows
+     up is named and counted as failed.
+  4. Phase 2.5: Configure each CAP interface directly with SSID/security/datapath, **then configure controller local radios** (wifi1/wifi2) with correct per-SSID settings (FT, steering, datapath/VLAN). Serial: one writer to the controller.
+  5. Phase 2.6: Local fallback on CAPs, concurrently (each restarts CAP mode), then the same wait again
+- `cap.certificate` / `capsman.certificate` on a CAP (e.g. `request`) is applied to
+  `/interface wifi cap`. Needed when the controller has `requirePeerCertificate: true`.
 - Detection: `detectWifiPackage()` returns `wifi-qcom` or null (wifiwave2 is rejected)
 - Example CAP interface configuration:
   ```
