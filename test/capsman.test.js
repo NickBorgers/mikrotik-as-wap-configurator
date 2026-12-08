@@ -15,7 +15,7 @@ const {
   radioCountByIdentity, bandFromName, planCapRenames, executeCapRenames,
   capIdentityOf, parseRemoteCaps, capsNotReady, waitForCaps
 } = require('../lib/cap-discovery');
-const { discoverCapInterfaces } = require('../lib/wifi-config');
+const { discoverCapInterfaces, ensureWifiInterfaceUp } = require('../lib/wifi-config');
 const { capCertificateArg } = require('../lib/capsman');
 const { prefixLines, withLogPrefix } = require('../apply-multiple-devices');
 
@@ -251,7 +251,46 @@ test('new CAP is found, renamed and returned with its identity', async () => {
   ]);
 });
 
+// Live regression (managed-wap-north, cAPGi-5HaxD2HaxD, swapped radios):
+// interfaces already correctly named -2g/-5g, the -2g radio entry not yet
+// listed when discovery ran. The board-type swap was applied to the -2g name
+// and flipped it to 5GHz.
+const MWN_TERSE = WIFI_TERSE.split('\n').filter(l => l.includes('managed-wap-north')).join('\n');
+const MWN_RADIO_PARTIAL = RADIO_DETAIL.split(/\n(?=\s*\d+\s)/)
+  .filter(e => e.includes('interface=managed-wap-north-5g')).join('\n');
+test('band fallback trusts an existing -2g/-5g name, even on a swapped board', () => {
+  assert.strictEqual(bandFromName('managed-wap-north-2g', true), '2.4GHz');
+  assert.strictEqual(bandFromName('managed-wap-north-5g', true), '5GHz');
+});
+test('a correctly named cAP ax with a missing radio entry is not flipped or renamed', async () => {
+  const commands = [];
+  const mt = {
+    async exec(cmd) {
+      commands.push(cmd);
+      if (cmd.includes('radio print')) return MWN_RADIO_PARTIAL;
+      if (cmd.includes('remote-cap print')) return REMOTE_CAPS;  // board-name cAPGi-5HaxD2HaxD
+      if (cmd.includes('print terse')) return MWN_TERSE;
+      return '';
+    }
+  };
+  const log = console.log;
+  console.log = quiet;
+  let found;
+  try { found = await discoverCapInterfaces(mt, '/interface/wifi', 'wifi-qcom'); } finally { console.log = log; }
+  assert.deepStrictEqual(found, [
+    { name: 'managed-wap-north-2g', identity: 'managed-wap-north', band: '2.4GHz' },
+    { name: 'managed-wap-north-5g', identity: 'managed-wap-north', band: '5GHz' }
+  ]);
+  assert.deepStrictEqual(commands.filter(c => / set /.test(c)), []);
+});
+
 section('Waiting for CAPs to join');
+test('a CAP whose interface has no radio band reported yet is not ready', () => {
+  const missing = capsNotReady({ remoteCaps: REMOTE_CAPS, interfaces: MWN_TERSE, radios: MWN_RADIO_PARTIAL },
+    ['managed-wap-north']);
+  assert.strictEqual(missing.length, 1);
+  assert.match(missing[0].reason, /no radio band reported yet for managed-wap-north-2g/);
+});
 test('ready when every CAP is Ok with all its radio interfaces', () => {
   const missing = capsNotReady({ remoteCaps: REMOTE_CAPS, interfaces: WIFI_TERSE, radios: RADIO_DETAIL },
     ['outdoor-wap-front', 'managed-wap-north']);
@@ -306,6 +345,33 @@ test('a controller query error keeps waiting rather than passing', async () => {
   const res = await waitForCaps(mt, ['a'], { timeoutMs: 6000, intervalMs: 3000, sleep: async ms => { t += ms; }, now: () => t, log: quiet });
   assert.strictEqual(res.ready, false);
   assert.match(res.missing[0].reason, /controller query failed/);
+});
+
+section('CAP-operated interfaces on the controller');
+test('no running poll, retry or toggle for a CAP-operated interface', async () => {
+  const commands = [];
+  let slept = 0;
+  const mt = { async exec(cmd) { commands.push(cmd); return cmd.includes('count-only') ? '1' : 'false'; } };
+  const log = console.log;
+  console.log = quiet;
+  let problem;
+  try {
+    problem = await ensureWifiInterfaceUp(mt, '/interface/wifi', 'outdoor-wap-east-2g-ssid2',
+      { capOperated: true, sleep: async ms => { slept += ms; } });
+  } finally { console.log = log; }
+  assert.strictEqual(problem, null);
+  assert.strictEqual(slept, 0);
+  assert.deepStrictEqual(commands, ['/interface/wifi print count-only where name="outdoor-wap-east-2g-ssid2" and bound']);
+});
+test('a CAP-operated interface not bound yet is a note, not a dead SSID', async () => {
+  const mt = { async exec() { return '0'; } };
+  const lines = [];
+  const log = console.log;
+  console.log = (...a) => lines.push(a.join(' '));
+  let problem;
+  try { problem = await ensureWifiInterfaceUp(mt, '/interface/wifi', 'x-5g', { capOperated: true }); } finally { console.log = log; }
+  assert.strictEqual(problem, null);
+  assert.match(lines.join('\n'), /not bound by its CAP yet/);
 });
 
 section('CAP certificate');

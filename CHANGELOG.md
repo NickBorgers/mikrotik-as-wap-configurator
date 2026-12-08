@@ -27,6 +27,15 @@ Moving it first in the CAP list did not help: it was a name filter, not timing.
   with the stagger delay. The rebind wait is 30s (was 15s).
 - `cap.certificate` / `capsman.certificate` on a CAP (for example `request`)
   is now applied to `/interface wifi cap`. It was ignored before.
+- Band fallback (no radio entry yet) trusts an existing `-2g`/`-5g` name; the
+  board-type swap applies only to default `wifiN` numbering. It used to flip a
+  correctly named cAP ax. The CAP wait now also requires a radio band for every
+  CAP interface, so discovery does not run before the radios are listed.
+- Controller-side CAP interfaces ("traffic processing on CAP") never show
+  `running`, so the v6.2.2 SSID-up check could never pass for them: every CAP
+  virtual burned its retry budget and was bounced, every CAP master was
+  deferred to the 90s re-check (10+ min applies). They now get one `bound`
+  read, reported as a note, with no retry or toggle.
 
 ## [6.4.2] - 2026-11-18 - Fix: Channel Settings Never Reached Radios With txPower
 
