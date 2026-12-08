@@ -5,11 +5,17 @@ const yaml = require('js-yaml');
 const { configureMikroTik, configureCapInterfacesOnController, configureLocalCapFallback, configureAccessLists, extractHostname } = require('./mikrotik-no-vlan-filtering.js');
 const { validateRouterConfig } = require('./lib/validate-router');
 const { waitForCapsOnController } = require('./lib/capsman');
-const { capIdentityOf } = require('./lib/cap-discovery');
+const { capIdentityOf, createStaggerGate } = require('./lib/cap-discovery');
 const { AsyncLocalStorage } = require('async_hooks');
 const util = require('util');
 
 const DEFAULT_CAP_WAIT_SECS = 120;
+// A CAP-mode restart drops a CAP's radios for about 8-10s on the live fleet
+// (2s disabled + ~6-8s for CAPsMAN to rebind; Phase 2 CAPs were all back
+// within 7s of the last finishing). A 10s gap means the previous CAP is
+// usually back before the next drops: at most one or two APs down at once,
+// for about 10s x (CAPs - 1) of extra time per phase.
+const DEFAULT_CAP_STAGGER_SECS = 10;
 
 // Concurrent CAP work interleaves output. Every console line printed inside
 // withLogPrefix() carries that device's label, so the log stays readable.
@@ -259,6 +265,7 @@ async function main() {
     console.log('  --delay <secs>   Wait between devices for client roaming (default: 5, sequential only)');
     console.log('  --no-delay       Skip delay between devices');
     console.log(`  --cap-wait <secs> CAPsMAN: max wait for all CAPs to join the controller (default: ${DEFAULT_CAP_WAIT_SECS})`);
+    console.log(`  --cap-stagger <secs> CAPsMAN: min gap between CAPs dropping radios when concurrent (default: ${DEFAULT_CAP_STAGGER_SECS})`);
     console.log('');
     console.log('Examples:');
     console.log('  node apply-multiple-devices.js multiple-devices.yaml');
@@ -293,6 +300,14 @@ async function main() {
 
   // CAPsMAN: CAPs are configured concurrently unless --sequential.
   const sequentialCaps = args.includes('--sequential');
+
+  // CAPsMAN: minimum gap between CAPs dropping their radios when concurrent.
+  let capStaggerSecs = DEFAULT_CAP_STAGGER_SECS;
+  const capStaggerIndex = args.indexOf('--cap-stagger');
+  if (capStaggerIndex !== -1 && args[capStaggerIndex + 1]) {
+    const parsed = parseFloat(args[capStaggerIndex + 1]);
+    if (!isNaN(parsed) && parsed >= 0) capStaggerSecs = parsed;
+  }
 
   // CAPsMAN: how long to wait for every CAP to (re)join the controller.
   let capWaitSecs = DEFAULT_CAP_WAIT_SECS;
@@ -539,9 +554,10 @@ async function main() {
         // Each CAP is a separate device and Phase 2 writes only to that CAP,
         // so they are configured concurrently. One wait below covers all of
         // them rejoining CAPsMAN. Output lines carry a [CAP] prefix.
-        console.log('Configuring CAPs concurrently (use --sequential to stagger them)\n');
+        console.log(`Configuring CAPs concurrently, radio drops at least ${capStaggerSecs}s apart (--cap-stagger; --sequential for one at a time)\n`);
+        const dropGate = createStaggerGate(capStaggerSecs * 1000);
         const capResults = await Promise.all(caps.map(deviceConfig => {
-          const mtConfig = buildMtConfig(deviceConfig);
+          const mtConfig = { ...buildMtConfig(deviceConfig), beforeRadioDrop: () => dropGate.turn() };
           const capIndex = devices.indexOf(deviceConfig) + 1;
           return withLogPrefix(capLabel(deviceConfig), async () => {
             try {
@@ -665,8 +681,10 @@ async function main() {
       // Phase 2.6 writes only to each CAP (never the controller), so CAPs run
       // concurrently and their rebind waits overlap. --sequential keeps the
       // old one-at-a-time order.
+      const fallbackGate = sequentialCaps ? null : createStaggerGate(capStaggerSecs * 1000);
       const configureFallback = async (cap) => {
         const capConfig = {
+          beforeRadioDrop: fallbackGate ? () => fallbackGate.turn() : undefined,
           host: cap.device.host,
           username: cap.device.username,
           password: cap.device.password,

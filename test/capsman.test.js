@@ -13,7 +13,8 @@ const assert = require('assert');
 const {
   field, parseCapField, parseCapInterfaces, allInterfaceNames, parseRadioBands,
   radioCountByIdentity, bandFromName, planCapRenames, executeCapRenames,
-  capIdentityOf, parseRemoteCaps, capsNotReady, waitForCaps
+  capIdentityOf, parseRemoteCaps, capsNotReady, waitForCaps,
+  createStaggerGate, capConnected
 } = require('../lib/cap-discovery');
 const { discoverCapInterfaces, ensureWifiInterfaceUp } = require('../lib/wifi-config');
 const { capCertificateArg } = require('../lib/capsman');
@@ -372,6 +373,62 @@ test('a CAP-operated interface not bound yet is a note, not a dead SSID', async 
   try { problem = await ensureWifiInterfaceUp(mt, '/interface/wifi', 'x-5g', { capOperated: true }); } finally { console.log = log; }
   assert.strictEqual(problem, null);
   assert.match(lines.join('\n'), /not bound by its CAP yet/);
+});
+
+section('Local fallback while connected to CAPsMAN');
+// Real `/interface wifi cap print` from outdoor-wap-front (RouterOS 7.21).
+const CAP_CONNECTED = `                    enabled: yes
+       discovery-interfaces: capsman-vlan
+                certificate: request
+         caps-man-addresses: 10.252.50.1
+              slaves-static: yes
+      requested-certificate: CAP-04F41C078FC0
+   current-caps-man-address: 04:F4:1C:93:F5:E2%capsman-vlan
+  current-caps-man-identity: managed-wap-south`;
+test('a CAP with a current CAPsMAN address is connected', () => {
+  assert.strictEqual(capConnected(CAP_CONNECTED), true);
+});
+test('an empty address is not read from the next line', () => {
+  const disconnected = CAP_CONNECTED
+    .replace('04:F4:1C:93:F5:E2%capsman-vlan', '')
+    .replace('managed-wap-south', '');
+  assert.strictEqual(capConnected(disconnected), false);
+  assert.strictEqual(capConnected(''), false);
+});
+test('a standby fallback SSID is not polled, retried or bounced', async () => {
+  const commands = [];
+  const mt = { async exec(cmd) { commands.push(cmd); return 'false'; } };
+  const problem = await ensureWifiInterfaceUp(mt, '/interface/wifi', 'wifi1-ssid4', { standby: true });
+  assert.strictEqual(problem, null);
+  assert.deepStrictEqual(commands, []);
+});
+
+section('Stagger gate');
+test('concurrent turns are granted at least the gap apart, first at once', async () => {
+  let t = 0;
+  const granted = [];
+  const sleeps = [];
+  const gate = createStaggerGate(10000, { now: () => t, sleep: async ms => { sleeps.push(ms); } });
+  await Promise.all(['a', 'b', 'c'].map(async name => { await gate.turn(); granted.push(name); }));
+  assert.deepStrictEqual(sleeps, [10000, 20000]);
+  assert.strictEqual(granted.length, 3);
+});
+test('a turn requested after the gap has passed does not wait', async () => {
+  let t = 0;
+  const sleeps = [];
+  const gate = createStaggerGate(10000, { now: () => t, sleep: async ms => { sleeps.push(ms); } });
+  await gate.turn();
+  t = 25000;
+  await gate.turn();
+  t = 30000;
+  await gate.turn();
+  assert.deepStrictEqual(sleeps, [5000]);
+});
+test('a zero gap never waits', async () => {
+  const sleeps = [];
+  const gate = createStaggerGate(0, { now: () => 0, sleep: async ms => { sleeps.push(ms); } });
+  await Promise.all([gate.turn(), gate.turn()]);
+  assert.deepStrictEqual(sleeps, []);
 });
 
 section('CAP certificate');

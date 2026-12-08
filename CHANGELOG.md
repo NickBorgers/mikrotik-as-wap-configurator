@@ -36,6 +36,13 @@ Moving it first in the CAP list did not help: it was a name filter, not timing.
   virtual burned its retry budget and was bounced, every CAP master was
   deferred to the 90s re-check (10+ min applies). They now get one `bound`
   read, reported as a note, with no retry or toggle.
+- Concurrent CAPs are staggered: the moment a CAP drops its radios (Phase 2
+  capsman-vlan/CAP-mode reconfigure, Phase 2.6 CAP-mode restart) is spaced at
+  least `--cap-stagger <secs>` (default 10) after the previous CAP's. A drop
+  lasts about 8-10s on the live fleet, so usually only one AP is down at once.
+- A CAP's local fallback SSIDs are not checked for `running` while the CAP is
+  connected to CAPsMAN (they are idle by design). When the CAP is not
+  connected, the check runs as before.
 
 ## [6.4.2] - 2026-11-18 - Fix: Channel Settings Never Reached Radios With txPower
 

@@ -160,12 +160,14 @@ const BAND_TO_INTERFACE = {
   discovery kept only names ending in -2g/-5g, so a new CAP was never configured.
 - Deployment phases:
   1. Phase 1: Enable CAPsMAN service on controller (no configuration objects)
-  2. Phase 2: CAPs configured concurrently (`--sequential` = one at a time + stagger)
+  2. Phase 2: CAPs configured concurrently, radio drops spaced by `--cap-stagger` (default 10s)
+     (`--sequential` = one at a time + stagger delay)
   3. Wait (bounded, `--cap-wait`, default 120s) until every CAP identity is in `remote-cap`
      with state Ok AND has its radio interfaces on the controller. A CAP that never shows
      up is named and counted as failed.
   4. Phase 2.5: Configure each CAP interface directly with SSID/security/datapath, **then configure controller local radios** (wifi1/wifi2) with correct per-SSID settings (FT, steering, datapath/VLAN). Serial: one writer to the controller.
-  5. Phase 2.6: Local fallback on CAPs, concurrently (each restarts CAP mode), then the same wait again
+  5. Phase 2.6: Local fallback on CAPs, concurrently (CAP-mode restarts spaced by `--cap-stagger`), then the same wait again.
+     Local fallback SSIDs are not `running`-checked while the CAP is connected to CAPsMAN (idle by design).
 - `cap.certificate` / `capsman.certificate` on a CAP (e.g. `request`) is applied to
   `/interface wifi cap`. Needed when the controller has `requirePeerCertificate: true`.
 - Detection: `detectWifiPackage()` returns `wifi-qcom` or null (wifiwave2 is rejected)
