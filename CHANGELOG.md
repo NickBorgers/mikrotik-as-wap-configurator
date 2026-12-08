@@ -1,5 +1,64 @@
 # Changelog
 
+## [6.5.0] - 2026-12-08 - Newly Joined CAPs Are Discovered; Staggered Concurrent CAPs
+
+A freshly reset CAP that joins CAPsMAN gets controller interfaces named
+`cap-wifi1` / `cap-wifi2` (RouterOS 7.21, wifi-qcom). `discoverCapInterfaces`
+kept only names ending in `-2g`/`-5g` and derived the CAP identity from the name,
+so the new CAP was never found, never renamed and never given SSIDs or channels.
+Its radios stayed disabled on the controller and it ran only on local fallback.
+Moving it first in the CAP list did not help: it was a name filter, not timing.
+
+### What changed
+- New `lib/cap-discovery.js`. Identity comes from each master interface's
+  `cap=<identity>@<base-mac>` field. Interfaces are renamed to
+  `<identity>-2g`/`-5g` by radio band, with a pure rename plan: swapped pairs go
+  through temporary names; a target name held by a stale interface is reported
+  and the interface is configured under its current name. Renames use
+  `execStrict` so "already have such name" is not taken as success.
+- The fixed 3s sleep before Phase 2.5 is replaced by polling: every configured
+  CAP identity must be in `remote-cap` with state Ok and have its radio
+  interfaces. Bounded by `--cap-wait <secs>` (default 120). A CAP that never
+  shows up is named and counted as failed. The same wait runs after Phase 2.6,
+  which restarts CAP mode on every CAP.
+- Phase 2 (CAP configure) and Phase 2.6 (local fallback and rebind wait) run
+  the CAPs concurrently, each line prefixed `[identity]`. Controller work
+  (Phase 1, 2.5, 2.75) stays serial. `--sequential` restores one CAP at a time
+  with the stagger delay. The rebind wait is 30s (was 15s).
+- `cap.certificate` / `capsman.certificate` on a CAP (for example `request`)
+  is now applied to `/interface wifi cap`. It was ignored before.
+- Band fallback (no radio entry yet) trusts an existing `-2g`/`-5g` name; the
+  board-type swap applies only to default `wifiN` numbering. It used to flip a
+  correctly named cAP ax. The CAP wait now also requires a radio band for every
+  CAP interface, so discovery does not run before the radios are listed.
+- Controller-side CAP interfaces ("traffic processing on CAP") never show
+  `running`, so the v6.2.2 SSID-up check could never pass for them: every CAP
+  virtual burned its retry budget and was bounced, every CAP master was
+  deferred to the 90s re-check (10+ min applies). They now get one `bound`
+  read, reported as a note, with no retry or toggle.
+- Concurrent CAPs are staggered: the moment a CAP drops its radios (Phase 2
+  capsman-vlan/CAP-mode reconfigure, Phase 2.6 CAP-mode restart) is spaced at
+  least `--cap-stagger <secs>` (default 10) after the previous CAP's. A drop
+  lasts about 8-10s on the live fleet, so usually only one AP is down at once.
+- A CAP's local fallback SSIDs are not checked for `running` while the CAP is
+  connected to CAPsMAN (they are idle by design). When the CAP is not
+  connected, the check runs as before.
+
+### Verified live (5 CAPs, RouterOS 7.21)
+- A freshly reset CAP (`cap-wifi1`/`cap-wifi2`) was found, renamed and given
+  its SSIDs and channels in one run.
+- Bands stayed correct on every CAP, including a cAP ax with swapped radios.
+- CAPs rejoined about 10s apart with the default stagger.
+- One CAP's wifi service crashed on the device during its Phase 2 reconfigure
+  (RouterOS wrote `autosupout.rif`). The CAP wait reported it as failed with
+  "no radio band reported yet". A device reboot restored it. The crash was not
+  reproduced; whether the reconfigure triggers it is unknown.
+
+### Known
+- A full fleet apply still takes about 10 minutes. Part of it is the running
+  check on the controller's own radios in Phase 2.5, which reports them as not
+  running after 90s. Not investigated.
+
 ## [6.4.2] - 2026-11-18 - Fix: Channel Settings Never Reached Radios With txPower
 
 `applyBandSettings` sent one line:
