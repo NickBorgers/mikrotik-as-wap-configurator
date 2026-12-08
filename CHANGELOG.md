@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased] - Fix: Newly Joined CAPs Were Never Discovered or Configured
+## [6.5.0] - 2026-12-08 - Newly Joined CAPs Are Discovered; Staggered Concurrent CAPs
 
 A freshly reset CAP that joins CAPsMAN gets controller interfaces named
 `cap-wifi1` / `cap-wifi2` (RouterOS 7.21, wifi-qcom). `discoverCapInterfaces`
@@ -43,6 +43,21 @@ Moving it first in the CAP list did not help: it was a name filter, not timing.
 - A CAP's local fallback SSIDs are not checked for `running` while the CAP is
   connected to CAPsMAN (they are idle by design). When the CAP is not
   connected, the check runs as before.
+
+### Verified live (5 CAPs, RouterOS 7.21)
+- A freshly reset CAP (`cap-wifi1`/`cap-wifi2`) was found, renamed and given
+  its SSIDs and channels in one run.
+- Bands stayed correct on every CAP, including a cAP ax with swapped radios.
+- CAPs rejoined about 10s apart with the default stagger.
+- One CAP's wifi service crashed on the device during its Phase 2 reconfigure
+  (RouterOS wrote `autosupout.rif`). The CAP wait reported it as failed with
+  "no radio band reported yet". A device reboot restored it. The crash was not
+  reproduced; whether the reconfigure triggers it is unknown.
+
+### Known
+- A full fleet apply still takes about 10 minutes. Part of it is the running
+  check on the controller's own radios in Phase 2.5, which reports them as not
+  running after 90s. Not investigated.
 
 ## [6.4.2] - 2026-11-18 - Fix: Channel Settings Never Reached Radios With txPower
 
